@@ -1,8 +1,8 @@
 'use strict'
 // Only loopback, no credentials, redirects or response bodies in the diagnostics.
-const http = require('node:http')
-const { performance } = require('node:perf_hooks')
-const { setTimeout: delay } = require('node:timers/promises')
+const http = require('http')
+const { performance } = require('perf_hooks')
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 const defaults = {
   "port": 5000,
   "service": "api-agendamento-ts",
@@ -13,18 +13,21 @@ const usage = [
   'node check-health.cjs [porta] [--json] [--contagem=5] [--intervalo=500]',
   '  [--timeout=4000] [--p95=300] [--minimo=100] [--aguardar=0]',
   '  [--tentativas=1] [--csv] [--detalhes] [--ipv6]' + (defaults.ready ? ' [--pronto]' : ''),
+  '  [--primeira=0] [--max-seguidas=100]',
+  '  --primeira exige um percentual mínimo de sucesso sem repetição.',
+  '  --max-seguidas limita a sequência de amostras com falha definitiva.',
   'Tempos em ms. --minimo é a disponibilidade percentual aceitável.',
   'O modo de espera não entra na amostra. Repetições entram no tempo da amostra.',
   'Padrão local de ' + defaults.service + ' · porta ' + defaults.port + ', rota ' + defaults.path
 ].join('\n')
 function parse(args, env = process.env) {
   const opts = { ...defaults, contagem: 1, intervalo: 500, timeout: 4000,
-    minimo: 100, tentativas: 1, aguardar: 0, p95: Infinity }
+    minimo: 100, primeira: 0, 'max-seguidas': 100, tentativas: 1, aguardar: 0, p95: Infinity }
   const bounds = { port: [1,65535], contagem: [1,100], intervalo: [50,60000],
-    timeout: [20,60000], minimo: [0,100], tentativas: [1,4], aguardar: [0,120000], p95: [1,240000] }
+    timeout: [20,60000], minimo: [0,100], primeira: [0,100], 'max-seguidas': [0,100], tentativas: [1,4], aguardar: [0,120000], p95: [1,240000] }
   const seen = new Set()
   const set = (key, value) => {
-    if (seen.has(key) || !Object.hasOwn(bounds,key)) throw new Error('Opção repetida ou desconhecida.')
+    if (seen.has(key) || !Object.prototype.hasOwnProperty.call(bounds,key)) throw new Error('Opção repetida ou desconhecida.')
     const [lo,hi] = bounds[key]
     if (!/^\d+$/.test(value) || Number(value)<lo || Number(value)>hi) throw new Error('Valor fora do intervalo de '+key)
     opts[key] = Number(value)
@@ -89,14 +92,32 @@ const round=value=>Math.round(value*100)/100
 function summarize(list,opts){
   const sorted=list.filter(x=>x.ok).map(x=>x.ms).sort((a,b)=>a-b)
   const percentile=q=>sorted[Math.ceil(sorted.length*q)-1]??null
-  const availability=100*sorted.length/list.length
+  const availability=list.length ? 100*sorted.length/list.length : 0
+  const recovered=list.filter(x=>x.ok && x.tries>1).length
+  const firstPass=list.length ? 100*(sorted.length-recovered)/list.length : 0
+  const attemptFailures={}
+  let streak=0, maxFailureStreak=0
+  for(const item of list) {
+    streak=item.ok ? 0 : streak+1
+    maxFailureStreak=Math.max(streak,maxFailureStreak)
+    for(const code of item.errors || (item.ok?[]:[item.code])) {
+      attemptFailures[code]=(attemptFailures[code]||0)+1
+    }
+  }
   const failures={}
   for(const item of list)if(!item.ok)failures[item.code]=(failures[item.code]||0)+1
   const p95=percentile(0.95)
+  const violations=[]
+  if (!sorted.length) violations.push('sem-sucesso')
+  if (availability<opts.minimo) violations.push('minimo')
+  if (firstPass<opts.primeira) violations.push('primeira')
+  if (maxFailureStreak>opts['max-seguidas']) violations.push('max-seguidas')
+  if (p95!==null && p95>opts.p95) violations.push('p95')
   return {service:opts.service,route:opts.path,samples:list.length,passed:sorted.length,
     availability:round(availability),p50:percentile(0.5),p95,failures,
-    retries:list.reduce((sum,r)=>sum+r.tries-1,0),
-    ok:sorted.length>0 && availability>=opts.minimo && p95<=opts.p95}
+    firstPass:round(firstPass),recovered,maxFailureStreak,attemptFailures,violations,
+    retries:list.reduce((sum,r)=>sum+(r.tries||1)-1,0),
+    ok:violations.length===0}
 }
 async function run(o,sample=measure){
   if(o.aguardar) {
@@ -110,10 +131,12 @@ async function run(o,sample=measure){
   for(let n=0;n<o.contagem;n++){
     if(n)await delay(o.intervalo)
     const start=performance.now()
+    const errors=[]
     for(let tries=1;tries<=o.tentativas;tries++){
       const r=await sample(o)
+      if(!r.ok)errors.push(r.code)
       if(r.ok||tries===o.tentativas||!['rede','recusada','timeout','interrompida','http_502','http_503','http_504'].includes(r.code)){
-        list.push({...r,tries,ms:Math.max(r.ms,Math.ceil(performance.now()-start))})
+        list.push({...r,tries,errors,ms:Math.max(r.ms,Math.ceil(performance.now()-start))})
         break
       }
       await delay(100*2**(tries-1))
@@ -125,12 +148,15 @@ async function run(o,sample=measure){
 function format(s,o){
   if(o.json)return JSON.stringify(s)
   if(o.csv){
-    const fields=['service','route','samples','passed','availability','p50','p95','retries','ok']
-    return fields.join(',')+'\n'+fields.map(k=>s[k]??'').join(',')
+    const fields=['service','route','samples','passed','availability','p50','p95','retries','ok','firstPass','recovered','maxFailureStreak','violations']
+    return fields.join(',')+'\n'+fields.map(k=>k==='violations'?s.violations.join('|'):(s[k]??'')).join(',')
   }
   const text=[s.service+' '+s.route+' · '+(s.ok?'OK':'FALHA'),
     s.passed+'/'+s.samples+' válidas · '+s.availability+'% · p50 '+(s.p50??'—')+' ms · p95 '+(s.p95??'—')+' ms',
-    'Repetições '+s.retries,'Falhas '+JSON.stringify(s.failures)]
+    'Primeira tentativa '+s.firstPass+'% · Recuperadas '+s.recovered+' · Maior sequência de falhas '+s.maxFailureStreak,
+    'Repetições '+s.retries+' · Erros por tentativa '+JSON.stringify(s.attemptFailures),
+    'Falhas definitivas '+JSON.stringify(s.failures)]
+  if(s.violations.length)text.push('Critérios não atendidos · '+s.violations.join(', '))
   if(s.readings)s.readings.forEach((m,i)=>text.push([i+1,m.code,m.ms+'ms',m.tries+'x'].join('  ')))
   return text.join('\n')
 }

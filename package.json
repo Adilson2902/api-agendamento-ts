@@ -20,7 +20,9 @@
   },
   "devDependencies": {},
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "health": "node check-health.cjs",
+    "test:health": "node --test local/local.test.cjs check-health.contract.cjs",
+    "test": "npm run test:health",
     "start": "nodemon ./src/server.ts"
   },
   "keywords": [],
